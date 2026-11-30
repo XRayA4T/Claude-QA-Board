@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.28.0"
+VERSION = "1.28.1"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 STATUSES = ("open", "answered", "resolved", "on_hold")
 
@@ -1619,10 +1619,10 @@ class Handler(BaseHTTPRequestHandler):
                 qid = int(parts[3])
                 if parts[4] == "answers":
                     return self._json(201, store.answer(qid, data.get("body"), data.get("author")))
-            if len(parts) == 4 and parts[1:3] == ["api", "answers"] and parts[3].isdigit():   # edit an answer
-                return self._json(200, store.update_answer(int(parts[3]), data.get("body"), data.get("author") or self._who(q)))
                 if parts[4] == "status":
                     return self._json(200, store.set_status(qid, data.get("status")))
+            if len(parts) == 4 and parts[1:3] == ["api", "answers"] and parts[3].isdigit():   # edit an answer
+                return self._json(200, store.update_answer(int(parts[3]), data.get("body"), data.get("author") or self._who(q)))
             if path == "/api/users":
                 return self._json(201, store.add_user(data.get("name"), data.get("kind") or "person"))
             if len(parts) == 5 and parts[1:3] == ["api", "users"] and parts[4] == "delete":
