@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.28.1"
+VERSION = "1.29.0"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 STATUSES = ("open", "answered", "resolved", "on_hold")
 
@@ -399,12 +399,63 @@ class Store:
             self.db.commit()
         return {"name": name, "kind": kind}
 
-    def remove_user(self, name):
+    # what a person or Claude wrote on the board, by name: questions asked and addressed, answers, document versions
+    POSTS = (("questions", "author"), ("questions", "to_whom"), ("answers", "author"), ("document_versions", "author"))
+
+    def post_counts(self):
+        """{name: {"questions": n, "to": n, "answers": n, "documents": n}} for every name on the board."""
+        out = {}
         with self.lock:
-            cur = self.db.execute("DELETE FROM users WHERE name=?", (clean_name(name),))
+            for (t, col), key in zip(self.POSTS, ("questions", "to", "answers", "documents")):
+                for r in self.db.execute("SELECT %s AS n, COUNT(*) AS c FROM %s GROUP BY %s" % (col, t, col)):
+                    out.setdefault(r["n"], {"questions": 0, "to": 0, "answers": 0, "documents": 0})[key] = r["c"]
+        return out
+
+    def _move_posts(self, old, new):
+        """Everything written by (or to) old is now by (or to) new. Inside the lock, not committed."""
+        moved = 0
+        for t, col in self.POSTS:
+            moved += self.db.execute("UPDATE %s SET %s=? WHERE %s=?" % (t, col, col), (new, old)).rowcount
+        return moved
+
+    def rename_user(self, name, new):
+        """Rename a user, moving their questions, answers and documents with them. Renaming to a name that is
+        already a user merges the two: everything moves to that user and the old name is removed."""
+        old, new = clean_name(name), clean_name(new)
+        if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,39}", new) or new in ("anyone", "unknown"):
+            raise ValueError("use a short name with letters, digits, - or _ (not 'anyone')")
+        if new == old:
+            raise ValueError("that is already the name")
+        with self.lock:
+            row = self.db.execute("SELECT kind, created FROM users WHERE name=?", (old,)).fetchone()
+            if not row:
+                raise KeyError("no user %s" % old)
+            merged = bool(self.db.execute("SELECT 1 FROM users WHERE name=?", (new,)).fetchone())
+            moved = self._move_posts(old, new)
+            if merged:
+                self.db.execute("DELETE FROM users WHERE name=?", (old,))
+            else:
+                self.db.execute("UPDATE users SET name=? WHERE name=?", (new, old))
             self.db.commit()
-        if not cur.rowcount:
-            raise KeyError("no user %s" % name)
+        return {"name": new, "from": old, "merged": merged, "moved": moved}
+
+    def remove_user(self, name, reassign=None):
+        """Remove a user. reassign: another user who takes over their questions, answers and documents (without
+        it they stay on the board under the removed name)."""
+        name = clean_name(name)
+        target = clean_name(reassign) if reassign else None
+        if target == name:
+            raise ValueError("pick someone else to take over their posts")
+        with self.lock:
+            if target and not self.db.execute("SELECT 1 FROM users WHERE name=?", (target,)).fetchone():
+                raise KeyError("no user %s" % target)
+            moved = self._move_posts(name, target) if target else 0
+            cur = self.db.execute("DELETE FROM users WHERE name=?", (name,))
+            if not cur.rowcount:
+                self.db.rollback()
+                raise KeyError("no user %s" % name)
+            self.db.commit()
+        return {"removed": name, "to": target, "moved": moved}
 
     def people(self):
         users = self.users()
@@ -1467,7 +1518,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/people":
                 return self._json(200, {"people": store.people()})
             if path == "/api/users":
-                return self._json(200, {"users": store.users()})
+                counts = store.post_counts()
+                return self._json(200, {"users": [dict(u, posts=counts.get(u["name"], {})) for u in store.users()]})
             if path == "/api/live":
                 live = dict(getattr(self.server, "live", None) or {"ts": 0})
                 live["attention"] = store.attention
@@ -1626,8 +1678,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/users":
                 return self._json(201, store.add_user(data.get("name"), data.get("kind") or "person"))
             if len(parts) == 5 and parts[1:3] == ["api", "users"] and parts[4] == "delete":
-                store.remove_user(urllib.parse.unquote(parts[3]))
-                return self._json(200, {"ok": True})
+                return self._json(200, dict(store.remove_user(urllib.parse.unquote(parts[3]), data.get("reassign")), ok=True))
+            if len(parts) == 5 and parts[1:3] == ["api", "users"] and parts[4] == "rename":
+                return self._json(200, dict(store.rename_user(urllib.parse.unquote(parts[3]), data.get("to")), ok=True))
             if len(parts) == 5 and parts[1:3] == ["api", "docs"] and parts[4] == "archive":
                 return self._json(200, store.set_archived(int(parts[3]), data.get("archived", True)))
             return self._json(404, {"error": "not found"})
@@ -1956,7 +2009,12 @@ textarea{min-height:80px;resize:vertical}
 .av.cl{background:var(--accent);color:#fff;font-size:21.6px}
 .ubadge{font-size:13.2px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;border:1px solid var(--line);border-radius:99px;padding:1px 8px;color:var(--muted);margin-left:4px}
 .ubadge.cl{border-color:var(--accent);color:var(--accent)}
-.rmuser.danger{border-color:#e5484d;color:#e5484d}
+.rmuser.danger,.uedit .danger{border-color:#e5484d;color:#e5484d}
+.urow{flex-wrap:wrap}.urow .ubtns{display:flex;gap:6px;flex:0 0 auto}
+.uedit{flex-basis:100%;display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:4px;padding:10px 12px;border-radius:8px;background:var(--drop)}
+.uedit label{display:flex;align-items:center;gap:8px;margin:0}
+.uedit input,.uedit select{width:auto;flex:0 1 300px;min-width:140px;font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--field);color:var(--fg)}
+.uedit .meta{flex-basis:100%}
 button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:8px;
 padding:7px 14px;cursor:pointer}
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
@@ -2348,19 +2406,53 @@ function renderToPills(){
   +(USERS.length?'':'<span class="meta">Add people on the Settings tab.</span>')}
 $('#topills').onclick=e=>{const b=e.target.closest('button');if(!b)return;toTouched=true;
  $('#to').value=b.dataset.to===$('#to').value?'':b.dataset.to;$('#anywarn').hidden=true;renderToPills()};
-function renderUsers(){
+// Rename (or merge into another user) and remove (giving their posts to someone else), in a panel under the row.
+let UEDIT=null;   // {name, mode: 'rename'|'remove', val}: kept while the list refreshes
+const plural=(n,w)=>n+' '+w+(n===1?'':'s');
+function postsText(u){const p=u.posts||{},bits=[];
+ if(p.questions)bits.push(plural(p.questions,'question'));if(p.answers)bits.push(plural(p.answers,'answer'));
+ if(p.documents)bits.push(plural(p.documents,'document version'));if(p.to)bits.push(plural(p.to,'question')+' addressed to them');
+ return bits.length?bits.join(', '):'nothing on the board yet'}
+function renderUsers(force){
  const list=$('#userlist');
+ if(!force&&UEDIT&&document.activeElement&&document.activeElement.closest&&document.activeElement.closest('#userlist .uedit'))return;   // typing in a panel: don't redraw under it
  if(!USERS.length){list.innerHTML='<div class="empty">No users yet. Add the team above.</div>';return}
- list.innerHTML=USERS.map(u=>{const cl=isClaude(u),dev=u.name==='dev-claude';
+ if(UEDIT&&!USERS.some(u=>u.name===UEDIT.name))UEDIT=null;
+ list.innerHTML=USERS.map(u=>{const cl=isClaude(u),dev=u.name==='dev-claude',ed=UEDIT&&UEDIT.name===u.name?UEDIT:null;
+  let panel='';
+  if(ed&&ed.mode==='rename'){const v=ed.val??u.name,other=USERS.find(x=>x.name===v.trim().toLowerCase().replace(/\s+/g,'-')&&x.name!==u.name);
+   panel=`<div class="uedit"><label>New name <input data-urename value="${esc(v)}" size="18" autocomplete="off"></label>
+    <button class="${other?'danger':'primary'}" data-udo="rename">${other?'Merge into '+esc(other.name):'Rename'}</button><button data-udo="cancel">Cancel</button>
+    <div class="meta">${other?`<b>${esc(other.name)}</b> already exists: ${esc(u.name)}'s posts (${esc(postsText(u))}) move to ${esc(other.name)}, and ${esc(u.name)} is removed.`
+      :`Their posts (${esc(postsText(u))}) move to the new name.`+(cl?' Change the name in that Claude\'s connection too (its <code>--who</code>).':'')}</div></div>`}
+  else if(ed&&ed.mode==='remove'){const others=USERS.filter(x=>x.name!==u.name);
+   const p=u.posts||{},any=p.questions||p.answers||p.documents||p.to;
+   panel=`<div class="uedit">${any?`<span>Give ${esc(u.name)}'s posts (${esc(postsText(u))}) to</span>
+    <select data-ureassign><option value="">nobody (keep them under ${esc(u.name)})</option>${others.map(x=>`<option value="${esc(x.name)}"${ed.val===x.name?' selected':''}>${esc(x.name)}</option>`).join('')}</select>`:`<span>${esc(u.name)} has nothing on the board.</span>`}
+    <button class="danger" data-udo="remove">Remove ${esc(u.name)}</button><button data-udo="cancel">Cancel</button></div>`}
   return `<div class="card urow"><div class="av${cl?' cl':''}" aria-hidden="true">${cl?'&#10035;':esc(u.name[0].toUpperCase())}</div>
   <div class="main"><b>${esc(u.name)}</b> <span class="ubadge${cl?' cl':''}">${cl?'Claude':'Person'}</span>
-  <div class="meta">${dev?'Claude Code on the server. It answers questions on this board and is listed first.':cl?'A Claude assistant (e.g. in someone\'s Claude Desktop).':'Picks themselves next to "I am".'}</div></div>
-  <button class="rmuser" data-rm="${esc(u.name)}">Remove</button></div>`}).join('')}
-$('#userlist').onclick=async e=>{const b=e.target.closest('button[data-rm]');if(!b)return;
- if(!b.dataset.confirm){b.dataset.confirm='1';b.textContent='Remove '+b.dataset.rm+'?';b.classList.add('danger');
-  setTimeout(()=>{if(b.isConnected){delete b.dataset.confirm;b.textContent='Remove';b.classList.remove('danger')}},4000);return}
- try{await api('/api/users/'+encodeURIComponent(b.dataset.rm)+'/delete',{});usermsg('Removed '+b.dataset.rm+'. Their questions and answers stay on the board.');usersSig='';loadUsers()}
- catch(err){usermsg(err.message,true)}};
+  <div class="meta">${dev?'Claude Code on the server. It answers questions on this board and is listed first.':cl?'A Claude assistant (e.g. in someone\'s Claude Desktop).':'Picks themselves next to "I am".'} · ${esc(postsText(u))}</div></div>
+  <div class="ubtns"><button data-uopen="rename" data-u="${esc(u.name)}">Rename</button><button class="rmuser" data-uopen="remove" data-u="${esc(u.name)}">Remove</button></div>${panel}</div>`}).join('');
+ const inp=list.querySelector('[data-urename]');if(inp&&document.activeElement!==inp&&UEDIT&&UEDIT.focus){inp.focus();inp.select();UEDIT.focus=false}}
+$('#userlist').addEventListener('input',e=>{if(!UEDIT)return;
+ if(e.target.matches('[data-urename]')){const pos=e.target.selectionStart;UEDIT.val=e.target.value;renderUsers(true);const i=$('#userlist [data-urename]');if(i){i.focus();i.setSelectionRange(pos,pos)}}
+ else if(e.target.matches('[data-ureassign]'))UEDIT.val=e.target.value});
+$('#userlist').addEventListener('keydown',e=>{if(e.target.matches('[data-urename]')){if(e.key==='Enter'){e.preventDefault();$('#userlist [data-udo="rename"]').click()}else if(e.key==='Escape'){UEDIT=null;renderUsers()}}});
+$('#userlist').onclick=async e=>{
+ const o=e.target.closest('button[data-uopen]');
+ if(o){UEDIT=UEDIT&&UEDIT.name===o.dataset.u&&UEDIT.mode===o.dataset.uopen?null:{name:o.dataset.u,mode:o.dataset.uopen,focus:true};renderUsers();return}
+ const d=e.target.closest('button[data-udo]');if(!d||!UEDIT)return;
+ if(d.dataset.udo==='cancel'){UEDIT=null;renderUsers();return}
+ const name=UEDIT.name;d.disabled=true;
+ try{if(d.dataset.udo==='rename'){
+   const r=await api('/api/users/'+encodeURIComponent(name)+'/rename',{to:(UEDIT.val??name).trim()});
+   if(store('qa-me')===r.from){store('qa-me',r.name);$('#me').value=r.name}
+   usermsg(r.merged?`Merged ${r.from} into ${r.name}: ${r.moved} post${r.moved===1?'':'s'} moved.`:`Renamed ${r.from} to ${r.name}; ${r.moved} post${r.moved===1?'':'s'} moved with them.`)}
+  else{const r=await api('/api/users/'+encodeURIComponent(name)+'/delete',{reassign:UEDIT.val||''});
+   usermsg(r.to?`Removed ${r.removed}; ${r.moved} post${r.moved===1?' now belongs':'s now belong'} to ${r.to}.`:`Removed ${r.removed}. Their questions and answers stay on the board under that name.`)}
+  UEDIT=null;usersSig='';await loadUsers();refresh()}
+ catch(err){d.disabled=false;usermsg(err.message,true)}};
 function usermsg(t,bad){const m=$('#usermsg');m.className=bad?'err':'ok';m.textContent=t}
 $('#adduser').onclick=async()=>{const n=$('#newuser').value.trim();if(!n)return usermsg('Type a name first.',true);
  try{const u=await api('/api/users',{name:n,kind:$('#newkind').value});$('#newuser').value='';usermsg('Added '+u.name+'.');usersSig='';loadUsers()}

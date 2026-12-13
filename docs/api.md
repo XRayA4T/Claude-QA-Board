@@ -45,8 +45,9 @@ The exact schemas are in `TOOLS` in [`server/qaboard.py`](../server/qaboard.py).
 | `GET /api/answers/ID` | Which question an answer is on (`question_id`), for "answer 872" links |
 | `GET /api/presence` | Who is on the board now: each person (by the name chosen next to "I am"), whether their terminal window is open, whether they are on the Live tab, and how many other terminals are attached to Claude's session. |
 | `POST /api/presence` | A board page checking in (every 15 s): `{id, who, view, term, hidden}`; `gone: true` when it closes. Silent for 75 s counts as gone. |
-| `GET /api/users`, `POST /api/users` | `{"name","kind": "person"/"claude"}` |
-| `POST /api/users/NAME/delete` | Removes a user |
+| `GET /api/users`, `POST /api/users` | `{"name","kind": "person"/"claude"}`; GET also gives each user's `posts` (questions, to, answers, documents) |
+| `POST /api/users/NAME/rename` | `{"to": "new-name"}`: renames the user and moves their questions (asked and addressed to them), answers and document versions with them. A name that is already a user merges the two. |
+| `POST /api/users/NAME/delete` | Removes a user. `{"reassign": "other-user"}` gives their questions, answers and document versions to that user first; without it they stay under the old name. |
 | `GET /api/people` | Every name the board knows |
 | `GET /api/docs?q=&question=&archived=1&limit=` | List documents |
 | `POST /api/docs?filename=&author=&title=&description=&question=&replace=&note=` | Raw upload; the request body is the file |
