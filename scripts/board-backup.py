@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""board-backup.py - run ON THE SERVER (backup-boards.sh sends it over SSH): make two zips of the QA boards.
+"""board-backup.py - run ON THE SERVER (backup-boards.sh sends it over SSH): two zips per QA board, each board in
+its own folder (OUT_DIR/<board>/):
 
-  qaboard-restart-<stamp>.zip    everything needed to start both boards on a new machine with all they know:
-                                 the boards' databases (questions, answers, users, settings), their code and look,
-                                 Claude's memory, settings, skills, plugins and its current conversations, the
-                                 project knowledge (CLAUDE.md, .claude/, work not on GitHub yet), the scripts and
-                                 cron lines that run it all, and RESTORE.md + restore.sh. No secrets: see RESTORE.md.
-  qaboard-documents-<stamp>.zip  every document version on both boards, for people: <board>/<active|resolved>/
-                                 <uploaded|by-claude>/<doc id> <title>/v<n> <file>, with index.csv. restore.sh can put
-                                 them back where the boards keep them.
+  qaboard-<board>-restart-<stamp>.zip    everything needed to start that board on a new machine with all it knows:
+        its database (questions, answers, users, settings), code and look, Claude's memory, settings, skills,
+        plugins and the current conversation in the board's project, the project's knowledge (CLAUDE.md, .claude/,
+        work not on GitHub yet), the scripts and cron lines that run it, and RESTORE.md + restore.sh.
+        No secrets: see RESTORE.md.
+  qaboard-<board>-documents-<stamp>.zip  every document version on the board, for people:
+        <active|resolved>/<uploaded|by-claude>/<doc id> <title>/v<n> <file>, with index.csv. restore.sh --docs
+        puts them back where the board keeps them.
 
-Usage: board-backup.py OUT_DIR [--full-history] [--no-docs]
+Each board's zips are complete on their own: what the boards share (Claude's settings, skills and plugins, the
+claude-box launcher, the start-up script) is in each.
+
+Usage: board-backup.py OUT_DIR [--board fff|cga]... [--full-history] [--no-docs]
+  --board          only this board (repeat for more; default: every board)
   --full-history   all of Claude's past conversations, not only the current one per project (adds GBs)
+  --no-docs        only the restart zips
 """
 import csv
 import io
@@ -30,7 +36,13 @@ OUT = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else 
 FULL = "--full-history" in sys.argv
 DOCS = "--no-docs" not in sys.argv
 STAMP = time.strftime("%Y-%m-%d_%H%M")
-BOARDS = [("fff", "qaboard"), ("cga", "qaboard-cga")]
+# each board: its folder, the project its Claude works in, and its own scripts on the server
+ALL = {"fff": {"dir": "qaboard", "project": "html", "wt": "web-terminal", "watch": "board-watch"},
+       "cga": {"dir": "qaboard-cga", "project": "CGAPortal", "wt": "web-terminal-cga", "watch": "board-watch-cga"}}
+WANT = [sys.argv[i + 1] for i, a in enumerate(sys.argv[:-1]) if a == "--board"] or list(ALL)
+for _b in WANT:
+    if _b not in ALL:
+        sys.exit("unknown board %s (fff or cga)" % _b)
 DOCKER = os.path.join(HOME, "docker")
 STATE = os.path.join(DOCKER, "claude-state")
 PACKED = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".zip", ".gz", ".tgz", ".pdf", ".mp4", ".mov", ".docx",
@@ -134,9 +146,9 @@ def board_db(z, name):
         os.unlink(tmp)
 
 
-def board_containers(z):
+def board_containers(z, env):
     out = []
-    for env, name in BOARDS:
+    for name in [ALL[env]["dir"]]:
         try:
             info = json.loads(subprocess.run(["docker", "inspect", name], capture_output=True, text=True,
                                              timeout=30).stdout)[0]
@@ -155,7 +167,8 @@ def board_containers(z):
     z.text("board-containers.json", json.dumps(out, indent=1))
 
 
-def claude_state(z):
+def claude_state(z, env):
+    mine = re.compile(r"-docker-projects-%s($|-)" % re.escape(ALL[env]["project"]))
     c = os.path.join(STATE, "claude")
     keep_top = {"settings.json", "skills", "plugins", "history.jsonl", "projects", "CLAUDE.md", "agents",
                 "commands", "output-styles", "hooks", "keybindings.json"}
@@ -179,9 +192,13 @@ def claude_state(z):
     # projects: memory always; conversations: the newest per project (what `claude -c` continues) or all
     proj = os.path.join(c, "projects")
     old_bytes, old_n = 0, 0
+    others = []
     for d in sorted(os.listdir(proj)) if os.path.isdir(proj) else []:
         p = os.path.join(proj, d)
         if not os.path.isdir(p):
+            continue
+        if not mine.search(d):
+            others.append(d)
             continue
         if os.path.isdir(os.path.join(p, "memory")):
             z.tree(os.path.join(p, "memory"), home(os.path.join(p, "memory")))
@@ -203,6 +220,9 @@ def claude_state(z):
                 if os.path.isdir(q) and sd != "memory":
                     for r, _, fs in os.walk(q):
                         old_bytes += sum(os.path.getsize(os.path.join(r, x)) for x in fs)
+    if others:
+        left_out.append(("Claude's notes for %d other folder(s) (%s)" % (len(others), ", ".join(o[-40:] for o in others[:6])),
+                         "they belong to other boards or other computers"))
     if not FULL and (old_n or old_bytes):
         left_out.append(("%d older conversations and the sub-agent / tool-output folders (%s)" % (old_n, human(old_bytes)),
                          "not needed to carry on; only the newest conversation per project is kept "
@@ -220,12 +240,12 @@ def claude_state(z):
             warnings.append("claude.json isn't valid JSON: left out")
 
 
-def docker_dir(z):
+def docker_dir(z, env):
     for f in ("claude-box", "Dockerfile", "settings.json", "box-settings.json", "gitconfig", "boards-at-boot.sh",
               "move-claude-box.sh"):
         z.file(os.path.join(DOCKER, f), home(os.path.join(DOCKER, f)))
     noise = re.compile(r"\.(log|pid|lock)$|\.bak|\.broken|^state\.json$|^ttyd(\.log)?(\.1)?$")
-    for d in ("web-terminal", "web-terminal-cga", "board-terminal", "board-watch", "board-watch-cga"):
+    for d in (ALL[env]["wt"], "board-terminal", ALL[env]["watch"]):
         p = os.path.join(DOCKER, d)
         if not os.path.isdir(p):
             continue
@@ -233,6 +253,8 @@ def docker_dir(z):
             q = os.path.join(p, f)
             if not os.path.isfile(q) or noise.search(f):
                 continue
+            if d == "board-terminal" and re.match(r"(%s)[.-]" % "|".join(b for b in ALL if b != env), f):
+                continue   # the other board's terminal settings
             if f.endswith(".cred"):
                 left_out.append(("docker/%s/%s" % (d, f), "web terminal password: deploy-qaboard.sh writes it again"))
             elif f == "config.json":
@@ -256,7 +278,11 @@ def docker_dir(z):
                          "logins and browser data: gh auth login (RESTORE.md)"))
     try:
         cron = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=10).stdout
-        z.text("crontab.txt", cron)
+        others = [ALL[b] for b in ALL if b != env]
+        def theirs(l):   # a line for another board only
+            return any(re.search(r"/(%s|%s)/" % (re.escape(o["wt"]), re.escape(o["watch"])), l) for o in others) or \
+                re.search(r"board-ttyd\.sh (%s)\b" % "|".join(b for b in ALL if b != env), l)
+        z.text("crontab.txt", "".join(l + "\n" for l in cron.splitlines() if not theirs(l)))
     except Exception as e:
         warnings.append("couldn't read the crontab: %s" % e)
 
@@ -265,9 +291,9 @@ def git(p, *a, **kw):
     return subprocess.run(["git", "-C", p] + list(a), capture_output=True, timeout=600, **kw)
 
 
-def projects(z):
+def projects(z, env):
     root = os.path.join(DOCKER, "projects")
-    for name in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+    for name in [ALL[env]["project"]]:
         p = os.path.join(root, name)
         if not os.path.isdir(p):
             continue
@@ -351,9 +377,9 @@ def projects(z):
                      "work that wasn't pushed"))
 
 
-def restart_zip(path):
+def restart_zip(path, env):
     z = Zip(path)
-    for env, name in BOARDS:
+    for name in [ALL[env]["dir"]]:
         b = os.path.join(HOME, name)
         if not os.path.isdir(b):
             warnings.append("no %s folder" % b)
@@ -367,10 +393,10 @@ def restart_zip(path):
             q = os.path.join(data, f)
             z.tree(q, home(q)) if os.path.isdir(q) else z.file(q, home(q))
     left_out.append(("the boards' documents (data/docs/)", "in the documents zip; restore.sh --docs puts them back"))
-    board_containers(z)
-    claude_state(z)
-    docker_dir(z)
-    projects(z)
+    board_containers(z, env)
+    claude_state(z, env)
+    docker_dir(z, env)
+    projects(z, env)
     return z
 
 
@@ -380,10 +406,10 @@ def safe(s, n=60):
     return (s[:n].rstrip() or "untitled")
 
 
-def documents_zip(path):
+def documents_zip(path, env):
     z = Zip(path)
     rows = []
-    for env, name in BOARDS:
+    for name in [ALL[env]["dir"]]:
         db_path = os.path.join(HOME, name, "data", "qaboard.db")
         docdir = os.path.join(HOME, name, "data", "docs")
         if not os.path.isfile(db_path):
@@ -398,7 +424,7 @@ def documents_zip(path):
         for r in q:
             resolved = bool(r["archived"]) or r["qstatus"] == "resolved"
             by_claude = r["author"] in claudes or r["author"].endswith("-claude") or r["author"] in ("claude", "portal")
-            arc = "%s/%s/%s/%04d %s/v%d %s" % (env.upper(), "resolved" if resolved else "active",
+            arc = "%s/%s/%04d %s/v%d %s" % ("resolved" if resolved else "active",
                                                 "by-claude" if by_claude else "uploaded", r["doc"], safe(r["title"]),
                                                 r["version"], safe(r["filename"], 120))
             src = os.path.join(docdir, r["path"])
@@ -418,23 +444,23 @@ def documents_zip(path):
                 "by_claude", "group", "created", "bytes", "board_path", "zip_path"])
     w.writerows(rows)
     z.text("index.csv", buf.getvalue())
-    z.text("README.txt", "Every document version on the QA boards, %s.\n\n"
-           "<BOARD>/active or resolved/  resolved = its question is resolved, or the document is archived\n"
+    z.text("README.txt", "Every document version on the %s QA board, %s.\n\n"
+           "active or resolved/           resolved = its question is resolved, or the document is archived\n"
            "  uploaded or by-claude/      who added that version\n"
            "    <doc id> <title>/v<n> <file name>\n\n"
            "index.csv lists them all, with where each one lives on its board (board_path).\n"
            "To put them back on a restored server:  bash restore.sh --docs %s\n"
-           % (time.strftime("%Y-%m-%d %H:%M"), os.path.basename(path)))
+           % (env.upper(), time.strftime("%Y-%m-%d %H:%M"), os.path.basename(path)))
     return z, len(rows)
 
 
 # ---------------------------------------------------------------- restore guide and script
-RESTORE_MD = r"""# Restoring the QA boards on a new machine
+RESTORE_MD = r"""# Restoring the %(BOARD)s QA board on a new machine
 
-This backup (%(stamp)s) holds everything the FFF and CGA boards need to start again with what they know:
+This backup (%(stamp)s) holds everything the %(BOARD)s board needs to start again with what it knows:
 the questions, answers, users and settings, the boards' code and look, Claude's memory, skills, plugins and current
 conversations, the knowledge kept in the projects, and the scripts and cron lines that run it all.
-The documents are in the second zip (qaboard-documents-...zip). **No passwords, keys or logins are in it**: the
+The documents are in the second zip (qaboard-%(board)s-documents-...zip). **No passwords, keys or logins are in it**: the
 table at the end says where each one goes.
 
 ## 1. A server
@@ -445,9 +471,11 @@ Your laptop's SSH key in `~claude/.ssh/authorized_keys` (the one in `~/.ssh/id_c
 ## 2. Put the files back
 Copy both zips to the server, then as **claude**:
 
-    unzip qaboard-restart-%(stamp)s.zip -d restore && cd restore
-    bash restore.sh                                     # files into place, crontab, projects cloned from GitHub
-    bash restore.sh --docs ../qaboard-documents-%(stamp)s.zip   # the documents, back where the boards keep them
+    unzip qaboard-%(board)s-restart-%(stamp)s.zip -d restore-%(board)s && cd restore-%(board)s
+    bash restore.sh                                     # files into place, crontab, project cloned from GitHub
+    bash restore.sh --docs ../qaboard-%(board)s-documents-%(stamp)s.zip   # the documents, back where the board keeps them
+
+Restoring the other board too: do the same with its zips; shared files already in place are left as they are.
 
 restore.sh won't overwrite anything already there unless you add `--force`.
 
@@ -455,14 +483,13 @@ restore.sh won't overwrite anything already there unless you add `--force`.
     docker build -t claude-box ~/docker
 
 ## 4. Start the boards (from your laptop)
-The board keys live on your laptop in `~/claude/Qaboard/` (`.fff-board-key`, `.cga-board-key`, `.fff-admin-key`,
-`.cga-admin-key`). deploy-qaboard.sh uses them, keeps the restored databases, and sets up the web terminals:
+The board's keys live on your laptop in `~/claude/Qaboard/` (`.%(board)s-board-key`, `.%(board)s-admin-key`).
+deploy-qaboard.sh uses them, keeps the restored database, and sets up the web terminals:
 
     cd ~/claude/Qaboard
-    ./deploy-qaboard.sh --env fff --remote claude@NEW-HOST
-    ./deploy-qaboard.sh --env cga --remote claude@NEW-HOST
-    bash restart-boards.sh --remote claude@NEW-HOST --install-boot     # start everything at every boot
-    bash restart-boards.sh --remote claude@NEW-HOST --yes              # start Claude now
+    ./deploy-qaboard.sh --env %(board)s --remote claude@NEW-HOST
+    bash restart-boards.sh --remote claude@NEW-HOST --install-boot           # start everything at every boot
+    bash restart-boards.sh --remote claude@NEW-HOST --env %(board)s --yes    # start Claude now
 
 The board settings this backup was running with are in `board-containers.json` (keys shown as REDACTED).
 
@@ -480,7 +507,7 @@ The board settings this backup was running with are in `board-containers.json` (
 | Browser logins Claude used | `~/docker/.config/google-chrome` | Sign in again when needed |
 
 ## 6. Check
-    bash restart-boards.sh --remote claude@NEW-HOST --status
+    bash restart-boards.sh --remote claude@NEW-HOST --env %(board)s --status
 
 Then point the laptops' tunnels (qaboard-connect.sh, `~/.ssh/config` Host qaboard) at the new host if its address
 changed.
@@ -578,32 +605,43 @@ echo; echo "Next: RESTORE.md steps 3 to 6 (build the image, deploy the boards fr
 """
 
 
-def main():
-    os.makedirs(OUT, exist_ok=True)
-    for f in os.listdir(OUT):           # one backup at a time in the folder
-        if f.startswith("qaboard-") and f.endswith(".zip"):
-            os.unlink(os.path.join(OUT, f))
-    rz = os.path.join(OUT, "qaboard-restart-%s.zip" % STAMP)
-    log("Making %s" % os.path.basename(rz))
-    z = restart_zip(rz)
+def one_board(env):
+    global left_out, included, warnings
+    left_out, included, warnings = [], [], []
+    out = os.path.join(OUT, env)
+    os.makedirs(out, exist_ok=True)
+    rz = os.path.join(out, "qaboard-%s-restart-%s.zip" % (env, STAMP))
+    log("[%s] making %s" % (env.upper(), os.path.basename(rz)))
+    z = restart_zip(rz, env)
     lo = "\n".join("- %s: %s" % (w, why) for w, why in left_out)
-    z.text("RESTORE.md", RESTORE_MD % {"stamp": STAMP, "left_out": lo})
+    z.text("RESTORE.md", RESTORE_MD % {"stamp": STAMP, "left_out": lo, "board": env, "BOARD": env.upper()})
     z.text("restore.sh", RESTORE_SH)
     total = sum(b for _, b in included)
-    z.text("MANIFEST.txt", "QA boards backup %s from %s\n\n%d files, %s before compression\n\nLeft out:\n%s\n\n"
-           "Warnings:\n%s\n\nFiles:\n%s\n" % (STAMP, os.uname().nodename, len(included), human(total), lo,
-                                           "\n".join(warnings) or "none",
-                                           "\n".join("%10d  %s" % (b, a) for a, b in sorted(included))))
+    z.text("MANIFEST.txt", "QA board %s backup %s from %s\n\n%d files, %s before compression\n\nLeft out:\n%s\n\n"
+           "Warnings:\n%s\n\nFiles:\n%s\n" % (env.upper(), STAMP, os.uname().nodename, len(included), human(total), lo,
+                                             "\n".join(warnings) or "none",
+                                             "\n".join("%10d  %s" % (b, a) for a, b in sorted(included))))
     z.close()
     log("  %d files, %s -> %s" % (len(included), human(total), human(os.path.getsize(rz))))
     if DOCS:
-        dz = os.path.join(OUT, "qaboard-documents-%s.zip" % STAMP)
-        log("Making %s" % os.path.basename(dz))
-        z, n = documents_zip(dz)
+        dz = os.path.join(out, "qaboard-%s-documents-%s.zip" % (env, STAMP))
+        log("[%s] making %s" % (env.upper(), os.path.basename(dz)))
+        z, n = documents_zip(dz, env)
         z.close()
         log("  %d document versions -> %s" % (n, human(os.path.getsize(dz))))
     for w in warnings:
-        log("WARNING: " + w)
+        log("WARNING: [%s] %s" % (env, w))
+
+
+def main():
+    import shutil
+    for env in WANT:                    # one backup at a time in the folder
+        old = os.path.join(OUT, env)
+        if os.path.isdir(old) and all(f.startswith("qaboard-") for f in os.listdir(old)):
+            shutil.rmtree(old)
+    os.makedirs(OUT, exist_ok=True)
+    for env in WANT:
+        one_board(env)
     log("DONE " + OUT)
 
 
