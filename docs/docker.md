@@ -254,3 +254,19 @@ terminal.
   finished child processes. Headless browsers in particular then pile up until nothing new can start.
 - **Paths:** the project is mounted at the same path as on the host, so `.claude/settings.local.json`
   and the project-scoped MCP entry match.
+
+
+## Backups
+
+`scripts/backup-boards.sh` (run from your laptop, with `board-backup.py` next to it) makes two zips on the server
+and copies them to `~/claude/Qaboard/backups/<date_time>/`, keeping the last 5:
+
+- `qaboard-restart-<stamp>.zip`: everything needed to start the boards again on a new machine with what they know:
+  the boards' databases, code and look, Claude's memory, settings, skills, plugins and current conversation per
+  project, the projects' Claude knowledge (CLAUDE.md, `.claude/`) and the work not on GitHub yet (unpushed
+  commits, uncommitted changes, new files, worktree changes), the scripts and cron lines. With `RESTORE.md` and
+  `restore.sh`. No passwords, keys or logins: RESTORE.md lists each one and where it goes.
+- `qaboard-documents-<stamp>.zip`: every document version, as `<BOARD>/<active|resolved>/<uploaded|by-claude>/`,
+  with `index.csv`. `restore.sh --docs` puts them back where the boards keep them.
+
+`--no-docs` makes only the restart zip; `--full-history` keeps all of Claude's past conversations.
