@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.29.0"
+VERSION = "1.29.1"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 STATUSES = ("open", "answered", "resolved", "on_hold")
 
@@ -2343,6 +2343,14 @@ function ansiToHtml(text){
    else if((c===38||c===48)&&p[i+1]===2){st[c===38?'fg':'bg']=`rgb(${p[i+2]},${p[i+3]},${p[i+4]})`;i+=4}}}
  emit(text.slice(last));return out}
 let liveTs=0,liveChanged=0,lastFlash=0;
+// a moment to read at a glance: "14:32" today, "yesterday 14:32", "17 Dec 14:32" this year, else with the year
+function stamp(t){const d=new Date(t*1000),n=new Date(),hm=d.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
+ const day=x=>new Date(x.getFullYear(),x.getMonth(),x.getDate()).getTime(),diff=Math.round((day(n)-day(d))/864e5);
+ if(diff===0)return hm;if(diff===1)return 'yesterday '+hm;
+ return d.toLocaleDateString([], d.getFullYear()===n.getFullYear()?{day:'numeric',month:'short'}:{day:'numeric',month:'short',year:'numeric'})+' '+hm}
+function lastUpdate(q){if(!q.updated||q.updated-q.created<60)return '';const a=q.answers.length?q.answers[q.answers.length-1]:null;
+ const by=a&&Math.abs((a.edited||a.created)-q.updated)<5?' by '+esc(a.author):'';
+ return ` · <span class="upd" title="Last update ${esc(new Date(q.updated*1000).toLocaleString())}">updated ${esc(stamp(q.updated))}${by}</span>`}
 function agoShort(t){const a=Date.now()/1000-t;return a<5?'just now':a<90?Math.round(a)+'s ago':ago(t)}
 // The mini box's light flashes green whenever the screen changes and fades to black in 1/4 s,
 // so steady activity shows as a pulse. Its border pulses red when the session needs someone.
@@ -2535,7 +2543,7 @@ $('#tabs').onclick=e=>{const f=e.target.dataset.f;if(f){filter=f;store('qa-filte
 function card(q){const open=expanded.has(q.id);const forMe=me()&&q.status==='open'&&(q.to===me()||q.to==='anyone')&&q.author!==me();
  const docs=q.documents||[];
  let h=`<div class="card q ${forMe?'forme':''}${q.status==='on_hold'?' held':''}" data-id="${q.id}" id="q-${q.id}"><h3 data-toggle="${q.id}"><span class="pill ${q.status}">${q.status.replace('_',' ')}</span>#${q.id} ${esc(q.title)}</h3>
- <div class="meta">${esc(q.author)} → ${esc(q.to)} · ${ago(q.created)} · ${q.answers.length} answer${q.answers.length===1?'':'s'}${docs.length?` · ${docs.length} document${docs.length===1?'':'s'}`:''}${DRAFTS['a'+q.id]?' · <span class="drafted" title="Your unsent answer is kept in this browser">✎ your draft</span>':''}</div>`;
+ <div class="meta">${esc(q.author)} → ${esc(q.to)} · <span title="Asked ${esc(new Date(q.created*1000).toLocaleString())}">${ago(q.created)}</span>${lastUpdate(q)} · ${q.answers.length} answer${q.answers.length===1?'':'s'}${docs.length?` · ${docs.length} document${docs.length===1?'':'s'}`:''}${DRAFTS['a'+q.id]?' · <span class="drafted" title="Your unsent answer is kept in this browser">✎ your draft</span>':''}</div>`;
  if(open){if(q.body)h+=`<div class="body md">${md(q.body)}</div>`;
   if(docs.length)h+=`<div class="att">Attached: ${docs.map(d=>`<a href="${url('/api/docs/'+d.id+'/view')}" target="_blank" rel="noopener">${esc(d.title)}</a>`).join('')}</div>`;
   const n=q.answers.length,early=a=>q.answers.indexOf(a)<n-SHOW_LAST;
