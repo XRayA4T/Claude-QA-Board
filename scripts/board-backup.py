@@ -305,7 +305,7 @@ def projects(z, env):
                        and not (d == "worktrees" and os.path.basename(r) == ".claude")]
             rel = os.path.relpath(r, p)
             for f in files:
-                if f in ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md"):
+                if f in ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "HANDOVER.md"):
                     z.file(os.path.join(r, f), home(os.path.join(r, f)))
             if ".claude" in dirs:   # not worktrees/: whole copies of the repo for Claude's helpers (saved below)
                 z.tree(os.path.join(r, ".claude"), home(os.path.join(r, ".claude")),

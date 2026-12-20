@@ -15,6 +15,11 @@ Config comes from config.json next to this file:
   {"board": "http://127.0.0.1:8787", "key": "...", "who": "dev-claude",
    "tmux_socket": "qaboard", "tmux_session": "claude", "poll": 15, "idle": 20}
 
+Daily handover (off unless "handover": true in config.json): once a day at "handover_at" ("05:30") in
+"handover_tz" ("Africa/Maputo"), when Claude is idle, it asks Claude to bring HANDOVER.md in its project up to
+date - the guide another Claude takes over from (e.g. when the Claude login changes). A file "handover.now"
+next to this script asks for one at the next idle moment (handover.sh --now). Last run: handover-state.json.
+
   board-watch.py            run forever
   board-watch.py --check    show what would be announced now, change nothing
 """
@@ -31,13 +36,68 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG = {"board": "http://127.0.0.1:8787", "key": "", "who": "dev-claude",
        "tmux_socket": "qaboard", "tmux_session": "claude", "poll": 15, "idle": 20,
-       "prompt_check": True}
+       "prompt_check": True, "handover": False, "handover_at": "05:30", "handover_tz": "Africa/Maputo"}
 try:
     with open(os.path.join(HERE, "config.json")) as f:
         CFG.update(json.load(f))
 except FileNotFoundError:
     pass
 STATE_FILE = os.path.join(HERE, "state.json")
+HANDOVER_STATE = os.path.join(HERE, "handover-state.json")
+HANDOVER_NOW = os.path.join(HERE, "handover.now")
+HANDOVER_PROMPT = (
+    "[Daily handover] Bring HANDOVER.md (in this project's top folder) up to date, or create it if it isn't "
+    "there. It is how another Claude takes over this work with none of your memory - for example when the Claude "
+    "login changes - so write it for a capable newcomer, not for yourself. Sections, in this order: "
+    "1 About this file (fixed: what it is for, kept up to date daily by the board's Claude, 'Last updated' with "
+    "date and time in CAT); 2 The project (what it is, repo and branches, folders that matter, how to run, test "
+    "and deploy, environments); 3 The team and how we work (who decides what, the QA board and its conventions, "
+    "the Feedback required list and which question it lives on); 4 Now (in progress: each item with its "
+    "question, branch or worktree and the next step; waiting on people: point to the Feedback required list; "
+    "done in the last 7 days); 5 Scheduled and background jobs (what runs when, where it is defined, e.g. "
+    ".claude/startup.md); 6 Accounts and access (which logins and profiles the work needs and where each is "
+    "kept - never the secrets themselves); 7 Gotchas and lessons learned; 8 First steps for a new Claude (a "
+    "short checklist: read this, CLAUDE.md and .claude/startup.md, run feedback_required and check_inbox, then "
+    "tell the team on the board you've taken over). Be specific (names, paths, question numbers), drop what is "
+    "no longer true, and keep it under about 400 lines. Make sure HANDOVER.md is in .git/info/exclude so it is "
+    "never committed. Then carry on with what you were doing.")
+
+
+def handover_due():
+    """'now' (asked for), 'daily' (time of day reached and not yet done today), or None."""
+    if os.path.exists(HANDOVER_NOW):
+        return "now"
+    if not CFG.get("handover"):
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        now = __import__("datetime").datetime.now(ZoneInfo(CFG.get("handover_tz") or "UTC"))
+    except Exception:
+        now = __import__("datetime").datetime.now()
+    hh, mm = (int(x) for x in str(CFG.get("handover_at") or "05:30").split(":")[:2])
+    try:
+        with open(HANDOVER_STATE) as f:
+            last = json.load(f).get("last")
+    except (FileNotFoundError, ValueError):
+        last = None
+    today = now.strftime("%Y-%m-%d")
+    return "daily" if (now.hour, now.minute) >= (hh, mm) and last != today else None
+
+
+def handover_done(why):
+    try:
+        from zoneinfo import ZoneInfo
+        now = __import__("datetime").datetime.now(ZoneInfo(CFG.get("handover_tz") or "UTC"))
+    except Exception:
+        now = __import__("datetime").datetime.now()
+    tmp = HANDOVER_STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"last": now.strftime("%Y-%m-%d"), "at": now.isoformat(timespec="minutes"), "why": why}, f)
+    os.replace(tmp, HANDOVER_STATE)
+    try:
+        os.unlink(HANDOVER_NOW)
+    except FileNotFoundError:
+        pass
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -301,6 +361,13 @@ def busy(text):
     return any(m in low for m in markers)
 
 
+def type_prompt(text):
+    target = CFG["tmux_session"]
+    tmux("send-keys", "-t", target, "-l", text)
+    time.sleep(0.3)
+    tmux("send-keys", "-t", target, "Enter")
+
+
 def announce(items):
     n = len(items)
     text = ("[QA board] New for you: %s. Use the qaboard tools to read %s and answer or act on %s, "
@@ -333,6 +400,8 @@ def main():
         p = pending()
         new = {k: v for k, v in p.items() if k not in seen}
         print("Would announce:" if new else "Nothing new to announce.")
+        print("Daily handover:", ("on at %s %s" % (CFG.get("handover_at"), CFG.get("handover_tz"))) if CFG.get("handover")
+              else "off", "| due now:" , handover_due() or "no")
         for v in new.values():
             print("  -", v)
         s = screen()
@@ -401,6 +470,15 @@ def main():
                     seen |= set(new)
                     save_state(seen)
                     log("announced: " + " | ".join(new.values()))
+                    last_change = time.time()
+            # the daily handover: only when there is nothing to announce and Claude is idle with an empty input box
+            due = handover_due() if s is not None and not new else None
+            if due:
+                idle_for = time.time() - last_change
+                if not busy(s) and idle_for >= CFG["idle"] and not draft(s):
+                    type_prompt(HANDOVER_PROMPT)
+                    handover_done(due)
+                    log("asked for the %s handover (HANDOVER.md)" % due)
                     last_change = time.time()
         except Exception as e:  # board restarting, tmux gone, etc. - try again next round
             log("waiting: %s" % e)
