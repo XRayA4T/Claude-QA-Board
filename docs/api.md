@@ -15,6 +15,8 @@ Every request needs the board key, as `?key=KEY` or an `X-QA-Key: KEY` header. T
 | `list_questions` | `status` (`unresolved`/`open`/`answered`/`on_hold`/`resolved`/`all`), `to`, `limit` | Lists questions with their answers. `unresolved` leaves out questions on hold. |
 | `get_question` | `id` | One question with its answers and attached documents |
 | `answer_question` | `id`, `answer` | Posts an answer |
+| `feedback_required` | | The Feedback required list, its question, and the team's replies since |
+| `update_feedback` | `list` | Replaces the list (edits Claude's last list when nobody has replied since, else posts it as a new answer) |
 | `resolve_question` | `id`, `reopen` | Marks a question resolved (or reopens it) |
 | `hold_question` | `id`, `release` | Puts a question on hold, or takes it off hold. Held questions drop out of every inbox and the watcher, and Claude is told to leave them alone. |
 | `upload_document` | `filename`, `content` or `content_base64`, `title`, `description`, `question_id`, `replace_id`, `note` | Stores a document, or a new version of one |
@@ -46,6 +48,8 @@ The exact schemas are in `TOOLS` in [`server/qaboard.py`](../server/qaboard.py).
 | `GET /api/presence` | Who is on the board now: each person (by the name chosen next to "I am"), whether their terminal window is open, whether they are on the Live tab, and how many other terminals are attached to Claude's session. |
 | `POST /api/presence` | A board page checking in (every 15 s): `{id, who, view, term, hidden}`; `gone: true` when it closes. Silent for 75 s counts as gone. |
 | `GET /api/users`, `POST /api/users` | `{"name","kind": "person"/"claude"}`; GET also gives each user's `posts` (questions, to, answers, documents) |
+| `GET /api/feedback` | The Feedback required list: `question` (where it lives), `list` (the newest answer by a Claude), `after` (replies since), `updated` |
+| `POST /api/feedback/setup` | `{"question": N}` uses question N for the list; without it a new "Feedback required" question to the board's Claude is started |
 | `POST /api/users/NAME/rename` | `{"to": "new-name"}`: renames the user and moves their questions (asked and addressed to them), answers and document versions with them. A name that is already a user merges the two. |
 | `POST /api/users/NAME/delete` | Removes a user. `{"reassign": "other-user"}` gives their questions, answers and document versions to that user first; without it they stay under the old name. |
 | `GET /api/people` | Every name the board knows |

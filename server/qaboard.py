@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.29.1"
+VERSION = "1.30.0"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 STATUSES = ("open", "answered", "resolved", "on_hold")
 
@@ -281,7 +281,7 @@ class Store:
             return self.get(qid)
 
     # -- settings made on the board's Settings tab (branding); they win over the command line's
-    SETTING_KEYS = ("name", "accent", "css", "logo")
+    SETTING_KEYS = ("name", "accent", "css", "logo", "feedback_question")
 
     def settings(self):
         with self.lock:
@@ -347,6 +347,66 @@ class Store:
         if not row:
             raise KeyError("no question #%s" % qid)
         return self._question(row)
+
+    # ---- the Feedback required list: what is waiting on someone, kept by the board's Claude as the newest of its
+    # answers on one question (the "feedback question"); people's replies there are the feedback.
+    FEEDBACK_BODY = (
+        "This question holds the board's **Feedback required** list (the Feedback required tab shows it).\n\n"
+        "Claude: keep your newest answer here the whole list of what is waiting on a person: decisions, approvals, "
+        "content, sign-offs and questions only they can answer, grouped by person, each item linking its question "
+        "(\"question 168\") with what exactly you need. Update it with update_feedback whenever it changes and "
+        "at least daily while items are open. Replies here are the team's feedback: act on them, then update the list.")
+
+    def _is_claude(self, name):
+        if name.endswith("-claude") or name in ("claude", "portal"):
+            return True
+        r = self.db.execute("SELECT kind FROM users WHERE name=?", (name,)).fetchone()
+        return bool(r and r["kind"] == "claude")
+
+    def feedback(self):
+        """{question, list (the newest Claude answer), after (replies since), updated} or {question: None}."""
+        with self.lock:
+            qid = (self.db.execute("SELECT value FROM settings WHERE key='feedback_question'").fetchone() or [None])[0]
+            if not qid:
+                return {"question": None}
+            row = self.db.execute("SELECT * FROM questions WHERE id=?", (int(qid),)).fetchone()
+            if not row:
+                return {"question": None, "missing": int(qid)}
+            q = self._question(row)
+            idx = max((i for i, a in enumerate(q["answers"]) if self._is_claude(a["author"])), default=-1)
+        lst = q["answers"][idx] if idx >= 0 else None
+        return {"question": {k: q[k] for k in ("id", "title", "author", "to", "status", "created", "updated")},
+                "list": lst, "after": q["answers"][idx + 1:] if idx >= 0 else q["answers"],
+                "updated": (lst.get("edited") or lst["created"]) if lst else None}
+
+    def feedback_setup(self, who, qid=None):
+        """Use an existing question for the list, or start one addressed to the board's Claude."""
+        who = clean_name(who)
+        if qid:
+            self.get(int(qid))   # raises KeyError if there's no such question
+        else:
+            with self.lock:
+                # the Claude that answers on this board: the one with the most answers (dev-claude on a new board)
+                c = self.db.execute("SELECT u.name FROM users u LEFT JOIN answers a ON a.author=u.name "
+                                    "WHERE u.kind='claude' GROUP BY u.name "
+                                    "ORDER BY COUNT(a.id) DESC, u.name='dev-claude' DESC, u.name").fetchone()
+            q = self.post("Feedback required", self.FEEDBACK_BODY, who, c["name"] if c else "anyone")
+            qid = q["id"]
+        self.set_setting("feedback_question", str(int(qid)))
+        return self.feedback()
+
+    def update_feedback(self, body, who):
+        """The board's Claude writes the whole list. Its last answer is edited in place when nobody has replied
+        since; otherwise the list is posted as a new answer (so it stays below the feedback it answers)."""
+        f = self.feedback()
+        if not f.get("question"):
+            raise KeyError("no Feedback required question yet: ask the team to set one up on the board's "
+                           "Feedback required tab")
+        who = clean_name(who)
+        lst = f["list"]
+        if lst and lst["author"] == who and not f["after"]:
+            return self.update_answer(lst["id"], body, who)
+        return self.answer(f["question"]["id"], body, who)
 
     def list(self, status="unresolved", to=None, limit=50):
         sql, args = "SELECT * FROM questions WHERE 1=1", []
@@ -805,6 +865,22 @@ def clean_name(name):
 
 TOOLS = [
     {
+        "name": "feedback_required",
+        "description": "The board's Feedback required list (what is waiting on a person), which you keep: the "
+                       "question it lives on, your current list and the team's replies since it. Replies are their "
+                       "feedback: act on them, then update the list with update_feedback.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "update_feedback",
+        "description": "Replace the board's Feedback required list with the whole new list (Markdown). Group it "
+                       "by person (### For Lorretta ...), each item linking its question ('question 168'), saying "
+                       "exactly what you need from them (a decision, an approval, content) and what happens next. "
+                       "Lead with a one-line summary of what changed since the last list. Call it whenever the list "
+                       "changes and at least once a day while items are open.",
+        "inputSchema": {"type": "object", "properties": {"list": {"type": "string"}}, "required": ["list"]},
+    },
+    {
         "name": "check_inbox",
         "description": "Show open questions addressed to you (or to anyone), and your own questions that "
                        "have received answers. Call this at the start of a task and whenever asked "
@@ -1036,6 +1112,10 @@ INSTRUCTIONS = (
     "answer_question gave you) instead of posting a second answer. "
     "Refer to questions as 'question 902' (or #902) and to answers as 'answer 872': the board turns them into links "
     "that open them. "
+    "The board's Feedback required tab shows a list you keep of everything waiting on a person (decisions, "
+    "approvals, content, sign-offs), grouped by person, each item linking its question: keep it current with "
+    "update_feedback whenever that changes and at least once a day while items are open; replies on it come in as "
+    "replies on its question (feedback_required). "
     "Put documents the team should be able to read (specs, reports, notes, screenshots) in the document store "
     "with upload_document, and link them from questions or answers as 'doc <id>'. "
     "When you run a deployment or another long multi-step job, report it with deployment_progress (the whole "
@@ -1087,6 +1167,15 @@ def call_tool(store, who, name, args, base_url=""):
         q = store.answer(int(args["id"]), args.get("answer"), who)
         return [_text("Answer %d added to #%d (replace it later with update_answer id=%d).\n%s"
                       % (q["answer_id"], q["id"], q["answer_id"], json.dumps(q, indent=1)))]
+    if name == "feedback_required":
+        f = store.feedback()
+        if not f.get("question"):
+            return [_text("There is no Feedback required list on this board yet (someone sets it up on the "
+                          "Feedback required tab).")]
+        return [_text(json.dumps(f, indent=1))]
+    if name == "update_feedback":
+        q = store.update_feedback(args.get("list"), who)
+        return [_text("The Feedback required list is updated (question #%d, answer %d)." % (q["id"], q["answer_id"]))]
     if name == "update_answer":
         q = store.update_answer(int(args["id"]), args.get("answer"), who)
         return [_text("Answer %d on #%d updated." % (q["answer_id"], q["id"]))]
@@ -1517,6 +1606,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, store.answer_info(int(path.split("/")[3])))
             if path == "/api/people":
                 return self._json(200, {"people": store.people()})
+            if path == "/api/feedback":
+                return self._json(200, store.feedback())
             if path == "/api/users":
                 counts = store.post_counts()
                 return self._json(200, {"users": [dict(u, posts=counts.get(u["name"], {})) for u in store.users()]})
@@ -1675,6 +1766,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(200, store.set_status(qid, data.get("status")))
             if len(parts) == 4 and parts[1:3] == ["api", "answers"] and parts[3].isdigit():   # edit an answer
                 return self._json(200, store.update_answer(int(parts[3]), data.get("body"), data.get("author") or self._who(q)))
+            if path == "/api/feedback/setup":
+                return self._json(200, store.feedback_setup(data.get("by") or self._who(q), data.get("question")))
             if path == "/api/users":
                 return self._json(201, store.add_user(data.get("name"), data.get("kind") or "person"))
             if len(parts) == 5 and parts[1:3] == ["api", "users"] and parts[4] == "delete":
@@ -2009,6 +2102,13 @@ textarea{min-height:80px;resize:vertical}
 .av.cl{background:var(--accent);color:#fff;font-size:21.6px}
 .ubadge{font-size:13.2px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;border:1px solid var(--line);border-radius:99px;padding:1px 8px;color:var(--muted);margin-left:4px}
 .ubadge.cl{border-color:var(--accent);color:var(--accent)}
+#fbbox .fbhead{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px 14px}#fbbox .fbhead h2{margin:0;font-size:1.3em}
+#fbbox .fbhead .btns{margin-left:auto;display:flex;gap:8px}
+#fbbox .fblist{margin:14px 0 6px;padding:14px 16px;border:1px solid var(--line);border-radius:10px;background:var(--field)}
+#fbbox .fbreply{border-left:3px solid var(--line);padding:4px 0 4px 12px;margin:10px 0}
+#fbbox textarea{width:100%;min-height:110px;font:inherit}
+#fbbox .fbsetup{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px}
+#fbbox .fbsetup input{width:110px}
 .rmuser.danger,.uedit .danger{border-color:#e5484d;color:#e5484d}
 .urow{flex-wrap:wrap}.urow .ubtns{display:flex;gap:6px;flex:0 0 auto}
 .uedit{flex-basis:100%;display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:4px;padding:10px 12px;border-radius:8px;background:var(--drop)}
@@ -2201,7 +2301,7 @@ a{color:var(--accent)}
 <header><div class="brand"><img src="/favicon.svg" alt="" width="34" height="34"><h1>{BRAND_HTML}<span>Q&amp;A Board <small class="ver">v{VERSION}</small></span></h1></div>
 <button class="mini" id="mini" hidden title="Claude's console - open the Live view" aria-label="Open the Live view"><pre id="minipre"></pre><span class="led"></span></button>
 <label class="me">I am <select id="me"><option value="">choose…</option></select></label></header>
-<nav class="views" id="views"><button data-v="questions">Questions</button><button data-v="docs">Documents</button><button data-v="live">Live</button><button data-v="deploys">Deploys</button><button data-v="users">Settings</button></nav>
+<nav class="views" id="views"><button data-v="questions">Questions</button><button data-v="feedback">Feedback required</button><button data-v="docs">Documents</button><button data-v="live">Live</button><button data-v="deploys">Deploys</button><button data-v="users">Settings</button></nav>
 <div class="deps" id="deps" hidden></div>
 </div>
 
@@ -2259,6 +2359,9 @@ a{color:var(--accent)}
 <div class="meta" style="margin-top:8px">Read-only copy of the Claude Code console on the server, refreshed every 2 seconds. To type to Claude, use the web terminal.</div>
 </section>
 
+<section id="v-feedback" hidden>
+<div class="card" id="fbbox"><div class="meta">Loading…</div></div>
+</section>
 <section id="v-docs" hidden>
 <div class="card">
   <div class="drop" id="drop">Drop files here, or <label style="color:var(--accent);cursor:pointer;text-decoration:underline">choose files<input type="file" id="file" multiple hidden></label>
@@ -2311,15 +2414,57 @@ function size(n){return n<1024?n+' B':n<1048576?(n/1024).toFixed(0)+' KB':(n/104
 const me=()=>($('#me').value.trim().toLowerCase().replace(/\s+/g,'-')||'');
 $('#me').onchange=()=>{store('qa-me',$('#me').value);refresh()};
 
+// ---- Feedback required: a list of what is waiting on a person, kept by the board's Claude (its newest answer on
+// one question); the box below sends feedback as a reply there, which reaches Claude like any reply.
+let FB=null,fbSig='',FBMSG='';
+async function loadFeedback(force){
+ let j;try{j=await api('/api/feedback')}catch(e){$('#fbbox').innerHTML='<div class="meta">'+esc(e.message)+'</div>';return}
+ const sig=JSON.stringify(j);if(!force&&sig===fbSig)return;
+ const ta=$('#fbbox textarea');if(!force&&ta&&document.activeElement===ta)return;   // typing: don't redraw under it
+ fbSig=sig;FB=j;renderFeedback()}
+function renderFeedback(){const j=FB,box=$('#fbbox');if(!j)return;
+ if(!j.question){
+  box.innerHTML=`<h2 style="margin:0 0 6px;font-size:1.3em">Feedback required</h2>
+   <div class="meta">${j.missing?'Question '+j.missing+' that held the list is gone. ':''}A list, kept by the board's Claude, of everything waiting on someone: decisions, approvals, content, sign-offs. It lives on one question; replies to it are your feedback.</div>
+   <div class="fbsetup"><button class="primary" data-fb="new">Start the list</button><span class="meta">or use an existing question:</span>
+    <input id="fbq" placeholder="e.g. 151" inputmode="numeric"><button data-fb="use">Use it</button></div><div class="meta" id="fbmsg"></div>`;return}
+ const q=j.question,l=j.list;
+ const reply=a=>`<div class="fbreply"><div class="meta">${esc(a.author)} · ${esc(stamp(a.edited||a.created))} <a href="#a-${a.id}" class="aref" data-goa="${a.id}">answer ${a.id}</a></div><div class="body md">${md(a.body)}</div></div>`;
+ box.innerHTML=`<div class="fbhead"><h2>Feedback required</h2>
+   <span class="meta">${l?`kept by ${esc(l.author)} · updated <span title="${esc(new Date(j.updated*1000).toLocaleString())}">${esc(stamp(j.updated))}</span>`:'not written yet'} · <a href="#q-${q.id}" class="qref" data-goq="${q.id}">question ${q.id}</a></span>
+   <span class="btns"><button data-fb="refresh" title="Ask ${esc(q.to)} to bring the list up to date">Ask ${esc(q.to)} to update</button></span></div>
+  ${l?`<div class="fblist body md">${md(l.body)}</div>`:`<div class="fblist meta">${esc(q.to)} hasn't written the list yet. Ask it to, with the button above.</div>`}
+  ${j.after.length?`<h3 style="margin:16px 0 4px;font-size:1.05em">Since this list</h3>${j.after.map(reply).join('')}`:''}
+  <h3 style="margin:16px 0 6px;font-size:1.05em">Give feedback</h3>
+  <textarea id="fbtext" placeholder="Answer any of the items above (say which question it's about, e.g. &quot;168: yes, merge and deploy&quot;). It goes to ${esc(q.to)} as a reply on question ${q.id}.">${esc(draftGet('fb')||'')}</textarea>
+  <div class="row" style="justify-content:flex-end;gap:10px"><span class="meta" id="fbmsg">${esc(FBMSG)}</span><button class="primary" data-fb="send" style="flex:0 0 auto">Send feedback</button></div>`}
+function draftGet(k){return store('qa-draft-'+k)||''}
+$('#fbbox').addEventListener('input',e=>{if(e.target.id==='fbtext'){try{store('qa-draft-fb',e.target.value)}catch(err){}}});
+$('#fbbox').onclick=async e=>{const b=e.target.closest('button[data-fb]');if(!b)return;
+ const say=(t,bad)=>{const m=$('#fbmsg');if(m){m.textContent=t;m.style.color=bad?'#e5484d':''}};
+ if(!me()){say('Choose who you are next to "I am" first.',true);return}
+ const k=b.dataset.fb;b.disabled=true;
+ try{
+  if(k==='new'||k==='use'){const n=k==='use'?+($('#fbq').value||'').replace(/\D/g,''):null;
+   if(k==='use'&&!n){say('Type the question number.',true);b.disabled=false;return}
+   await api('/api/feedback/setup',{by:me(),question:n})}
+  else if(k==='refresh'){await api(`/api/questions/${FB.question.id}/answers`,{author:me(),body:'Please bring the Feedback required list up to date.'});FBMSG='Asked. The new list shows here when it is ready.'}
+  else if(k==='send'){const t=$('#fbtext').value.trim();if(!t){say('Write your feedback first.',true);b.disabled=false;return}
+   await api(`/api/questions/${FB.question.id}/answers`,{author:me(),body:t});try{store('qa-draft-fb','')}catch(err){}
+   $('#fbtext').value='';FBMSG='Sent to '+FB.question.to+'.'}
+  await loadFeedback(true);setTimeout(()=>{FBMSG='';const m=$('#fbmsg');if(m)m.textContent=''},6000)}
+ catch(err){say(err.message,true)}
+ b.disabled=false};
+
 // ---- views
 if(location.hash==='#settings')location.hash='#users';
-let view=['#docs','#live','#users','#deploys'].includes(location.hash)?location.hash.slice(1):(store('qa-view')||'questions');
+let view=['#docs','#live','#users','#deploys','#feedback'].includes(location.hash)?location.hash.slice(1):(store('qa-view')||'questions');
 function showView(v){view=v;store('qa-view',v);if(v!=='deploys')focusDep=null;
  document.querySelectorAll('#views button').forEach(b=>b.classList.toggle('on',b.dataset.v===v));
- $('#v-questions').hidden=v!=='questions';$('#v-docs').hidden=v!=='docs';$('#v-live').hidden=v!=='live';$('#v-users').hidden=v!=='users';$('#v-deploys').hidden=v!=='deploys';if(v==='users'){loadSettings();if(!UPD)checkUpdate(false)}if(typeof presence==='function')setTimeout(presence,50);refresh()}
+ $('#v-questions').hidden=v!=='questions';$('#v-docs').hidden=v!=='docs';$('#v-feedback').hidden=v!=='feedback';$('#v-live').hidden=v!=='live';$('#v-users').hidden=v!=='users';$('#v-deploys').hidden=v!=='deploys';if(v==='users'){loadSettings();if(!UPD)checkUpdate(false)}if(typeof presence==='function')setTimeout(presence,50);refresh()}
 $('#views').onclick=e=>{const b=e.target.closest('button');if(b&&b.dataset.v)showView(b.dataset.v)};
 $('#mini').onclick=()=>{showView('live');window.scrollTo(0,0)};
-function refresh(){loadUsers();view==='docs'?loadDocs():view==='live'?loadLive():view==='users'?null:view==='deploys'?loadDeps():load()}
+function refresh(){loadUsers();view==='docs'?loadDocs():view==='live'?loadLive():view==='users'?null:view==='deploys'?loadDeps():view==='feedback'?loadFeedback():load()}
 setInterval(()=>{if(!document.hidden)loadLive()},2000);
 
 // ---- live console (sent by the board watcher on the server, when it runs with --live)
