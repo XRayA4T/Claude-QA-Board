@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.30.0"
+VERSION = "1.30.1"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 STATUSES = ("open", "answered", "resolved", "on_hold")
 
@@ -1873,6 +1873,23 @@ class Updater:
         with urllib.request.urlopen(req, timeout=20) as r:
             return r.read(limit + 1)[:limit + 1]
 
+    def _source(self):
+        """Where to download qaboard.py from. raw.githubusercontent.com serves a branch's files from a cache
+        that can lag a push by many minutes, so for the GitHub repository, ask which commit main is at and fetch
+        that commit's copy (never stale). Falls back to the plain URL if GitHub's API can't be reached."""
+        if self.url != UPDATE_URL:
+            return self.url
+        try:
+            req = urllib.request.Request("https://api.github.com/repos/%s/commits/main" % self.repo, headers={
+                "User-Agent": "qaboard/%s" % VERSION, "Accept": "application/vnd.github.sha"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                sha = r.read(100).decode().strip()
+            if re.fullmatch(r"[0-9a-f]{40}", sha):
+                return "https://raw.githubusercontent.com/%s/%s/server/qaboard.py" % (self.repo, sha)
+        except Exception:
+            pass
+        return self.url
+
     def status(self, force=False):
         out = {"enabled": self.enabled, "version": VERSION, "update": self.state}
         if not self.enabled:
@@ -1882,7 +1899,7 @@ class Updater:
         if force or not self.cache or time.time() - self.checked > 3600:
             info = {"checked": time.time()}
             try:
-                src = self._get(self.url).decode("utf-8", "replace")
+                src = self._get(self._source()).decode("utf-8", "replace")
                 m = re.search(r'^VERSION = "([^"]+)"', src, re.M)
                 info["latest"] = m.group(1) if m else None
             except Exception as e:   # offline, rate limited: say so, keep running
@@ -1922,7 +1939,7 @@ class Updater:
         try:
             if not (os.access(self.path, os.W_OK) and os.access(os.path.dirname(self.path), os.W_OK)):
                 return fail("qaboard.py can't be replaced here (a read-only mount?): redeploy the board instead")
-            src = self._get(self.url)
+            src = self._get(self._source())
             if len(src) > 4 * 1024 * 1024:
                 return fail("the download is too big")
             m = re.search(rb'^VERSION = "([^"]+)"', src, re.M)
