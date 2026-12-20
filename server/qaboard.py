@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.30.1"
+VERSION = "1.30.2"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 STATUSES = ("open", "answered", "resolved", "on_hold")
 
@@ -281,7 +281,7 @@ class Store:
             return self.get(qid)
 
     # -- settings made on the board's Settings tab (branding); they win over the command line's
-    SETTING_KEYS = ("name", "accent", "css", "logo", "feedback_question")
+    SETTING_KEYS = ("name", "accent", "css", "logo", "feedback_question", "feedback_list")
 
     def settings(self):
         with self.lock:
@@ -351,11 +351,16 @@ class Store:
     # ---- the Feedback required list: what is waiting on someone, kept by the board's Claude as the newest of its
     # answers on one question (the "feedback question"); people's replies there are the feedback.
     FEEDBACK_BODY = (
-        "This question holds the board's **Feedback required** list (the Feedback required tab shows it).\n\n"
-        "Claude: keep your newest answer here the whole list of what is waiting on a person: decisions, approvals, "
-        "content, sign-offs and questions only they can answer, grouped by person, each item linking its question "
-        "(\"question 168\") with what exactly you need. Update it with update_feedback whenever it changes and "
-        "at least daily while items are open. Replies here are the team's feedback: act on them, then update the list.")
+        "This question holds the board's **Feedback required** list, shown on the Feedback required tab.\n\n"
+        "**Claude:** the list is the answer you write with update_feedback; the tab keeps showing it until you "
+        "write the next one. It is the whole list of what is waiting on a person: decisions, approvals, content, "
+        "sign-offs and questions only they can answer, grouped by person (### For Lorretta), each item linking "
+        "its question (\"question 168\"), saying exactly what you need from them and what happens once you have "
+        "it. Start with one line on what changed since the last list.\n\n"
+        "**Replies here are the team's feedback** (sent from the tab). For each reply: do what it says, answer it "
+        "briefly here if it needs an answer (answer_question), then ALWAYS call update_feedback with the whole "
+        "list of what is still waiting, so the tab never shows less than everything outstanding. Update it too "
+        "whenever something on it changes elsewhere, and at least once a day while items are open.")
 
     def _is_claude(self, name):
         if name.endswith("-claude") or name in ("claude", "portal"):
@@ -373,7 +378,13 @@ class Store:
             if not row:
                 return {"question": None, "missing": int(qid)}
             q = self._question(row)
-            idx = max((i for i, a in enumerate(q["answers"]) if self._is_claude(a["author"])), default=-1)
+            mark = (self.db.execute("SELECT value FROM settings WHERE key='feedback_list'").fetchone() or [None])[0]
+            ans = q["answers"]
+            idx = next((i for i, a in enumerate(ans) if mark and str(a["id"]) == mark), -1)
+            if idx < 0:   # no list written with update_feedback yet: the newest Claude answer that looks like a list
+                looks = lambda b: len(b) > 150 and (re.search(r"(?m)^#{1,4} ", b) or len(re.findall(r"(?m)^\s*[-*] ", b)) >= 2)
+                idx = max((i for i, a in enumerate(ans) if self._is_claude(a["author"]) and looks(a["body"])),
+                          default=max((i for i, a in enumerate(ans) if self._is_claude(a["author"])), default=-1))
         lst = q["answers"][idx] if idx >= 0 else None
         return {"question": {k: q[k] for k in ("id", "title", "author", "to", "status", "created", "updated")},
                 "list": lst, "after": q["answers"][idx + 1:] if idx >= 0 else q["answers"],
@@ -393,6 +404,7 @@ class Store:
             q = self.post("Feedback required", self.FEEDBACK_BODY, who, c["name"] if c else "anyone")
             qid = q["id"]
         self.set_setting("feedback_question", str(int(qid)))
+        self.set_setting("feedback_list", None)
         return self.feedback()
 
     def update_feedback(self, body, who):
@@ -404,9 +416,13 @@ class Store:
                            "Feedback required tab")
         who = clean_name(who)
         lst = f["list"]
-        if lst and lst["author"] == who and not f["after"]:
-            return self.update_answer(lst["id"], body, who)
-        return self.answer(f["question"]["id"], body, who)
+        mark = self.settings().get("feedback_list")
+        if lst and str(lst["id"]) == mark and lst["author"] == who and not f["after"]:   # nobody replied: edit it
+            out = self.update_answer(lst["id"], body, who)
+        else:
+            out = self.answer(f["question"]["id"], body, who)
+        self.set_setting("feedback_list", str(out["answer_id"]))   # the tab shows this answer as the list
+        return out
 
     def list(self, status="unresolved", to=None, limit=50):
         sql, args = "SELECT * FROM questions WHERE 1=1", []
@@ -873,7 +889,9 @@ TOOLS = [
     },
     {
         "name": "update_feedback",
-        "description": "Replace the board's Feedback required list with the whole new list (Markdown). Group it "
+        "description": "Replace the board's Feedback required list with the WHOLE list of what is still waiting on "
+                       "someone (Markdown) - never just a reply or the items that changed: the tab shows this list "
+                       "until the next one. Group it "
                        "by person (### For Lorretta ...), each item linking its question ('question 168'), saying "
                        "exactly what you need from them (a decision, an approval, content) and what happens next. "
                        "Lead with a one-line summary of what changed since the last list. Call it whenever the list "
@@ -1115,7 +1133,8 @@ INSTRUCTIONS = (
     "The board's Feedback required tab shows a list you keep of everything waiting on a person (decisions, "
     "approvals, content, sign-offs), grouped by person, each item linking its question: keep it current with "
     "update_feedback whenever that changes and at least once a day while items are open; replies on it come in as "
-    "replies on its question (feedback_required). "
+    "replies on its question (feedback_required): act on each, then call update_feedback again with the whole list "
+    "of what is still waiting, so the tab never shows less than everything outstanding. "
     "Put documents the team should be able to read (specs, reports, notes, screenshots) in the document store "
     "with upload_document, and link them from questions or answers as 'doc <id>'. "
     "When you run a deployment or another long multi-step job, report it with deployment_progress (the whole "
@@ -1165,8 +1184,12 @@ def call_tool(store, who, name, args, base_url=""):
         return [_text(hold + json.dumps(q, indent=1))]
     if name == "answer_question":
         q = store.answer(int(args["id"]), args.get("answer"), who)
-        return [_text("Answer %d added to #%d (replace it later with update_answer id=%d).\n%s"
-                      % (q["answer_id"], q["id"], q["answer_id"], json.dumps(q, indent=1)))]
+        fq = (store.settings().get("feedback_question") or "")
+        hint = ("\nThis is the Feedback required question: your answer shows as a reply under the list. Now call "
+                "update_feedback with the whole list of what is still waiting (without what this settled)."
+                if fq == str(q["id"]) else "")
+        return [_text("Answer %d added to #%d (replace it later with update_answer id=%d).%s\n%s"
+                      % (q["answer_id"], q["id"], q["answer_id"], hint, json.dumps(q, indent=1)))]
     if name == "feedback_required":
         f = store.feedback()
         if not f.get("question"):
@@ -2453,7 +2476,8 @@ function renderFeedback(){const j=FB,box=$('#fbbox');if(!j)return;
   ${l?`<div class="fblist body md">${md(l.body)}</div>`:`<div class="fblist meta">${esc(q.to)} hasn't written the list yet. Ask it to, with the button above.</div>`}
   ${j.after.length?`<h3 style="margin:16px 0 4px;font-size:1.05em">Since this list</h3>${j.after.map(reply).join('')}`:''}
   <h3 style="margin:16px 0 6px;font-size:1.05em">Give feedback</h3>
-  <textarea id="fbtext" placeholder="Answer any of the items above (say which question it's about, e.g. &quot;168: yes, merge and deploy&quot;). It goes to ${esc(q.to)} as a reply on question ${q.id}.">${esc(draftGet('fb')||'')}</textarea>
+  <div class="meta" style="margin:-2px 0 6px">Reply to one or more items: start each with its question number, then your answer or decision. ${esc(q.to)} acts on it, replies under the list, and updates the list to what is still waiting.</div>
+  <textarea id="fbtext" placeholder="e.g.&#10;168: yes, merge and deploy&#10;169: start building, but leave the video links out for now">${esc(draftGet('fb')||'')}</textarea>
   <div class="row" style="justify-content:flex-end;gap:10px"><span class="meta" id="fbmsg">${esc(FBMSG)}</span><button class="primary" data-fb="send" style="flex:0 0 auto">Send feedback</button></div>`}
 function draftGet(k){return store('qa-draft-'+k)||''}
 $('#fbbox').addEventListener('input',e=>{if(e.target.id==='fbtext'){try{store('qa-draft-fb',e.target.value)}catch(err){}}});
@@ -2465,7 +2489,7 @@ $('#fbbox').onclick=async e=>{const b=e.target.closest('button[data-fb]');if(!b)
   if(k==='new'||k==='use'){const n=k==='use'?+($('#fbq').value||'').replace(/\D/g,''):null;
    if(k==='use'&&!n){say('Type the question number.',true);b.disabled=false;return}
    await api('/api/feedback/setup',{by:me(),question:n})}
-  else if(k==='refresh'){await api(`/api/questions/${FB.question.id}/answers`,{author:me(),body:'Please bring the Feedback required list up to date.'});FBMSG='Asked. The new list shows here when it is ready.'}
+  else if(k==='refresh'){await api(`/api/questions/${FB.question.id}/answers`,{author:me(),body:'Please bring the Feedback required list up to date: check what is still waiting on each of us, then post the whole list with update_feedback.'});FBMSG='Asked. The new list shows here when it is ready.'}
   else if(k==='send'){const t=$('#fbtext').value.trim();if(!t){say('Write your feedback first.',true);b.disabled=false;return}
    await api(`/api/questions/${FB.question.id}/answers`,{author:me(),body:t});try{store('qa-draft-fb','')}catch(err){}
    $('#fbtext').value='';FBMSG='Sent to '+FB.question.to+'.'}
