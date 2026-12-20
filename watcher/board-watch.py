@@ -56,7 +56,7 @@ HANDOVER_PROMPT = (
     "question, branch or worktree and the next step; waiting on people: point to the Feedback required list; "
     "done in the last 7 days); 5 Scheduled and background jobs (what runs when, where it is defined, e.g. "
     ".claude/startup.md); 6 Accounts and access (which logins and profiles the work needs and where each is "
-    "kept - never the secrets themselves); 7 Gotchas and lessons learned; 8 First steps for a new Claude (a "
+    "kept - never the secrets themselves, not even the board's key: write key=<board key> in examples); 7 Gotchas and lessons learned; 8 First steps for a new Claude (a "
     "short checklist: read this, CLAUDE.md and .claude/startup.md, run feedback_required and check_inbox, then "
     "tell the team on the board you've taken over). Be specific (names, paths, question numbers), drop what is "
     "no longer true, and keep it under about 400 lines. Make sure HANDOVER.md is in .git/info/exclude so it is "
