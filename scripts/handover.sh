@@ -100,9 +100,9 @@ restart_watchers() {   # run.sh starts the watcher again within 10 seconds
 }
 
 set_config() {   # handover on/off (and the time) in that board's watcher config
-  rsh python3 - "$ENV" "$WATCH" "$1" "$AT" <<'PY'
+  rsh python3 - "$ENV" "$WATCH" "$1" "${AT:-same}" <<'PY'
 import json, os, sys
-env, watch, on, at = sys.argv[1], sys.argv[2], sys.argv[3] == "on", sys.argv[4]
+env, watch, on, at = sys.argv[1], sys.argv[2], sys.argv[3] == "on", sys.argv[4].replace("same", "")
 p = os.path.expanduser("~/docker/%s/config.json" % watch)
 d = json.load(open(p))
 d["handover"] = on
